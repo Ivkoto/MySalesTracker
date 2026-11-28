@@ -103,7 +103,7 @@ Blazor Server (.NET 10) application for tracking event sales with brand-based pr
 - **Weather forecast**
   - Open-Meteo forecasts for 1 to 10 days, with 3 days selected by default
   - City search and current-location selection with browser permission
-  - Try device location on the first forecast visit per session, then fall back to the last searched city in browser storage, or Sofia
+  - The home card and the forecast page share one startup location choice: device location, then the last searched city in browser storage, then Sofia
   - Remember the last successful city search per browser for later fallback
   - Daily and hourly temperature, wind, rain probability, and precipitation amounts
   - Colour-coded bars showing hourly rainfall amounts

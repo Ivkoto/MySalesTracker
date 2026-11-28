@@ -263,6 +263,28 @@ public sealed class PriceAdministrationTests
         await renderer.CloseAsync(id);
     }
 
+    [Fact]
+    public async Task SaveButtonClick_SavesSelectedListWithoutBrowserConfirmation()
+    {
+        var repository = new ControlledProductRepository();
+        repository.EnqueueSuccess(CreateProduct(Brand.Totem, PriceList.BG, 20m));
+        var js = new DenyingConfirmJs();
+
+        await using var renderer = new PricesRenderer(CreateServices(repository, js));
+        var id = await renderer.OpenAsync();
+
+        await renderer.ClickByClassAsync(id, "edit-price-button");
+        await renderer.TypePriceAsync(id, "25");
+        await renderer.ClickByClassAsync(id, "btn-primary", "btn-sm");
+
+        var request = Assert.Single(renderer.ReplacedRequests);
+        Assert.Equal(PriceList.BG, request.PriceList);
+        Assert.Equal(25m, Assert.Single(request.Rules).Price);
+        Assert.Contains("Цените са обновени.", renderer.Text(id));
+        Assert.Equal(0, js.Calls);
+        await renderer.CloseAsync(id);
+    }
+
     static Product CreateProduct(Brand brand, PriceList priceList, decimal price)
         => CreateProduct(7, "Свещ", brand, priceList, price);
 
@@ -287,7 +309,7 @@ public sealed class PriceAdministrationTests
             ]
         };
 
-    static ServiceProvider CreateServices(ControlledProductRepository productRepository)
+    static ServiceProvider CreateServices(ControlledProductRepository productRepository, IJSRuntime? jsRuntime = null)
     {
         var priceRuleRepository = new RecordingPriceRuleRepository();
         return new ServiceCollection()
@@ -295,7 +317,7 @@ public sealed class PriceAdministrationTests
             .AddSingleton(new ProductService(productRepository, NullLogger<ProductService>.Instance))
             .AddSingleton(new PriceRuleService(priceRuleRepository, productRepository, NullLogger<PriceRuleService>.Instance))
             .AddSingleton<INotificationService>(new NoOpNotificationService())
-            .AddSingleton<IJSRuntime>(new ConfirmJs())
+            .AddSingleton(jsRuntime ?? new DenyingConfirmJs())
             .AddSingleton<PriceRuleRepositoryAccessor>(new PriceRuleRepositoryAccessor(priceRuleRepository))
             .BuildServiceProvider();
     }
@@ -383,13 +405,19 @@ public sealed class PriceAdministrationTests
         public Task NotifyProductCreatedAsync(CancellationToken ct = default) => Task.CompletedTask;
     }
 
-    sealed class ConfirmJs : IJSRuntime
+    // Any browser dialog would cancel the save, so a passing test proves none is shown.
+    sealed class DenyingConfirmJs : IJSRuntime
     {
+        public int Calls { get; private set; }
+
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
             => InvokeAsync<TValue>(identifier, CancellationToken.None, args);
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
-            => ValueTask.FromResult((TValue)(object)true);
+        {
+            Calls++;
+            return ValueTask.FromResult((TValue)(object)false);
+        }
     }
 
     sealed class AcknowledgementHold

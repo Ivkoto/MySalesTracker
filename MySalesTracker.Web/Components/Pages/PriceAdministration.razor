@@ -3,7 +3,6 @@
 @inject PriceRuleService PriceRuleSvc
 @inject ProductService ProductSvc
 @inject INotificationService Notifications
-@inject IJSRuntime JSRuntime
 
 <PageTitle>Цени</PageTitle>
 
@@ -495,21 +494,6 @@ else
             }
 
             inputs.Add(new PriceRuleInput(price, rule.UnitsPerSale, rule.IsDefault));
-        }
-
-        var confirmed = await JSRuntime.InvokeAsync<bool>(
-            "confirm",
-            $"Цените за {product.ProductName} в листа {priceList.GetDisplayName()} ще бъдат заменени. Да продължа ли?");
-
-        if (!confirmed)
-        {
-            return;
-        }
-
-        // The draft may have been replaced while the confirmation was open.
-        if (session != editSession)
-        {
-            return;
         }
 
         isSaving = true;

@@ -3,6 +3,7 @@
 @implements IDisposable
 
 @inject WeatherState State
+@inject WeatherLocationStartup Startup
 @inject IWeatherService WeatherSvc
 @inject IJSRuntime JS
 
@@ -34,7 +35,7 @@
         <button type="button" class="location-button @(State.CurrentLocation is not null ? "location-button-active" : null)"
                 aria-label="Използвай текущото ми местоположение"
                 title="Използвай текущото ми местоположение"
-                disabled="@IsBusy" aria-busy="@isLocating" @onclick="UseCurrentLocation">
+                disabled="@(IsBusy || isStartupPending)" aria-busy="@isLocating" @onclick="UseCurrentLocation">
             @if (isLocating)
             {
                 <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
@@ -75,9 +76,9 @@
     </button>
 </form>
 
-@if (error is not null)
+@if ((searchError ?? error) is { } visibleError)
 {
-    <div class="alert alert-danger weather-alert" role="alert">@error</div>
+    <div class="alert alert-danger weather-alert" role="alert">@visibleError</div>
 }
 
 @if (summary is not null && SelectedDay is { } selectedDay)
@@ -190,6 +191,8 @@
 
     string city = "Sofia";
     string? error;
+    // A failed manual search outlives the automatic forecast that follows it.
+    string? searchError;
     int displayDays
     {
         get => State.DisplayDays;
@@ -199,14 +202,13 @@
     bool isLoading;
     bool isLocating;
     bool isSearching;
+    bool isStartupPending;
     bool isDisposed;
     bool shouldPositionHourlyForecast;
     int selectionVersion;
     int searchRequestId;
     ElementReference hourlyScroller;
     bool IsBusy => isLoading || isLocating || isSearching;
-
-    public sealed record LocationResult(double Latitude, double Longitude, string? Error, string? City = null);
 
     sealed record HourEntry(DateTime Time, double Temp, double Wind, int Prob, double Mm);
 
@@ -266,7 +268,7 @@
     {
         if (firstRender)
         {
-            if (!State.LocationAttempted)
+            if (!Startup.IsComplete)
             {
                 await TryInitialLocation();
             }
@@ -296,119 +298,73 @@
     async Task TryInitialLocation()
     {
         var version = ++selectionVersion;
-        LocationResult? location = null;
-
+        // Only the location button is disabled: a city search may still be started meanwhile.
+        isStartupPending = true;
+        StateHasChanged();
         try
         {
-            location = await JS.InvokeAsync<LocationResult>("weatherLocation.getCurrent");
-        }
-        catch (JSException)
-        {
-        }
-        catch (OperationCanceledException)
-        {
-        }
+            var initial = await Startup.ResolveAsync();
 
-        if (isDisposed || version != selectionVersion)
-        {
-            return;
-        }
-
-        if (location is { Error: null } && !string.IsNullOrWhiteSpace(location.City))
-        {
-            State.CurrentLocation = new WeatherState.Coordinates(location.Latitude, location.Longitude);
-            State.City = city = location.City.Trim();
-            State.Store(null);
-            summary = null;
-            State.LocationAttempted = true;
-            await Load();
-            if (!isDisposed)
-            {
-                StateHasChanged();
-            }
-            return;
-        }
-
-        var savedCity = await GetSavedCity();
-        if (isDisposed || version != selectionVersion)
-        {
-            return;
-        }
-
-        savedCity = savedCity?.Trim();
-        var useSavedCity = false;
-        if (!string.IsNullOrWhiteSpace(savedCity)
-            && !string.Equals(State.City, savedCity, StringComparison.OrdinalIgnoreCase))
-        {
-            useSavedCity = true;
-            State.CurrentLocation = null;
-            State.City = city = savedCity;
-            State.Store(null);
-            summary = null;
-        }
-
-        if (summary is null && !await Load() && useSavedCity)
-        {
             if (isDisposed || version != selectionVersion)
             {
                 return;
             }
 
-            // The saved city cannot be resolved; the Sofia default is the last resort.
-            State.CurrentLocation = null;
-            State.City = city = "Sofia";
-            State.Store(null);
-            summary = null;
-            await Load();
-        }
+            if (Startup.Apply(initial))
+            {
+                city = State.City;
+                summary = null;
+            }
 
-        if (isDisposed || version != selectionVersion)
-        {
-            return;
-        }
+            if (summary is null && !await Load() && initial.Source == InitialLocationSource.SavedCity)
+            {
+                if (isDisposed || version != selectionVersion)
+                {
+                    return;
+                }
 
-        State.LocationAttempted = summary is not null;
-        StateHasChanged();
-    }
+                // The saved city cannot be resolved; the Sofia default is the last resort.
+                Startup.UseDefaultCity();
+                city = State.City;
+                summary = null;
+                await Load();
+            }
 
-    async Task<string?> GetSavedCity()
-    {
-        try
-        {
-            return await JS.InvokeAsync<string?>("weatherLocation.getSavedCity");
-        }
-        catch (JSException)
-        {
-            return null;
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
-    }
+            if (isDisposed || version != selectionVersion)
+            {
+                return;
+            }
 
-    async Task RememberCity(string selectedCity)
-    {
-        try
-        {
-            await JS.InvokeVoidAsync("weatherLocation.saveCity", selectedCity);
+            if (summary is not null)
+            {
+                Startup.MarkComplete();
+            }
         }
-        catch (JSException)
+        finally
         {
-        }
-        catch (OperationCanceledException)
-        {
+            isStartupPending = false;
+            if (!isDisposed)
+            {
+                StateHasChanged();
+            }
         }
     }
 
     async Task UseCurrentLocation()
     {
+        if (isStartupPending)
+        {
+            // The automatic lookup already owns the browser request and decides the location.
+            return;
+        }
+
+        searchError = null;
         error = null;
         isLocating = true;
         var version = ++selectionVersion;
         try
         {
-            var location = await JS.InvokeAsync<LocationResult>("weatherLocation.getCurrent");
+            var location = await JS.InvokeAsync<DeviceLocation>("weatherLocation.getCurrent");
             if (isDisposed || version != selectionVersion)
             {
                 return;
@@ -433,7 +389,7 @@
             State.City = city = location.City!.Trim();
             State.Store(null);
             summary = null;
-            State.LocationAttempted = true;
+            Startup.MarkComplete();
             await Load();
         }
         catch (JSException)
@@ -452,6 +408,9 @@
 
     async Task SearchCity()
     {
+        // A new manual attempt replaces any message from the previous one.
+        searchError = null;
+
         city = city.Trim();
         if (string.IsNullOrWhiteSpace(city))
         {
@@ -509,7 +468,7 @@
 
         if (found is null)
         {
-            error = failure;
+            searchError = failure;
             // Keep the current selection; only restore the input text to it.
             if (!string.IsNullOrWhiteSpace(State.City))
             {
@@ -521,12 +480,12 @@
 
         // A successful manual search supersedes any lookup that was still in flight.
         selectionVersion++;
-        State.LocationAttempted = true;
+        Startup.MarkComplete();
         State.CurrentLocation = detectedLocation;
         State.City = city = requestedCity;
         error = null;
         CommitSummary(found, current);
-        await RememberCity(requestedCity);
+        await Startup.RememberCityAsync(requestedCity);
         StateHasChanged();
     }
 

@@ -71,7 +71,7 @@ public sealed class WeatherPageTests
         var weather = new WeatherServiceFake();
         var js = new LocationJsFake
         {
-            Result = new Weather.LocationResult(0, 0, "denied"),
+            Result = new DeviceLocation(0, 0, "denied"),
             SavedCity = "Plovdiv"
         };
         await using var services = CreateServices(state, weather, js);
@@ -105,7 +105,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var js = new LocationJsFake { Result = new Weather.LocationResult(0, 0, "denied") };
+        var js = new LocationJsFake { Result = new DeviceLocation(0, 0, "denied") };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
 
@@ -156,12 +156,12 @@ public sealed class WeatherPageTests
         await renderer.Dispatcher.InvokeAsync(async () =>
         {
             var page = await renderer.OpenAsync();
-            var pending = new TaskCompletionSource<Weather.LocationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = new TaskCompletionSource<DeviceLocation>(TaskCreationOptions.RunContinuationsAsynchronously);
             js.PendingResult = pending.Task;
             var locating = renderer.UseLocationAsync(page);
 
             await renderer.SearchCityAsync(page, "Plovdiv");
-            pending.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pending.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await locating;
 
             Assert.Null(state.CurrentLocation);
@@ -190,7 +190,7 @@ public sealed class WeatherPageTests
         });
 
         js.SavedCity = "Plovdiv";
-        js.Result = new Weather.LocationResult(0, 0, "denied");
+        js.Result = new DeviceLocation(0, 0, "denied");
         var nextState = new WeatherState();
         var nextWeather = new WeatherServiceFake();
         await using var nextServices = CreateServices(nextState, nextWeather, js);
@@ -361,7 +361,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var js = new LocationJsFake { Result = new Weather.LocationResult(0, 0, failure) };
+        var js = new LocationJsFake { Result = new DeviceLocation(0, 0, failure) };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
 
@@ -388,7 +388,7 @@ public sealed class WeatherPageTests
         var weather = new WeatherServiceFake();
         var js = new LocationJsFake
         {
-            PendingResult = Task.FromException<Weather.LocationResult>(canceled
+            PendingResult = Task.FromException<DeviceLocation>(canceled
                 ? new OperationCanceledException()
                 : new JSException("Browser request failed"))
         };
@@ -436,7 +436,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var js = new LocationJsFake { Result = new Weather.LocationResult(45.123456, 12.345678, null) };
+        var js = new LocationJsFake { Result = new DeviceLocation(45.123456, 12.345678, null) };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
 
@@ -484,7 +484,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pending = new TaskCompletionSource<Weather.LocationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = new TaskCompletionSource<DeviceLocation>(TaskCreationOptions.RunContinuationsAsynchronously);
         var js = new LocationJsFake();
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -506,13 +506,19 @@ public sealed class WeatherPageTests
         });
     }
 
-    [Fact]
-    public async Task FailedManualSearch_LeavesStartupLookupRunning()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedManualSearch_LeavesStartupLookupRunning(bool deniedWithSavedCity)
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pending = new TaskCompletionSource<Weather.LocationResult>();
-        var js = new LocationJsFake { PendingResult = pending.Task };
+        var pending = new TaskCompletionSource<DeviceLocation>();
+        var js = new LocationJsFake
+        {
+            PendingResult = pending.Task,
+            SavedCity = deniedWithSavedCity ? "Пловдив" : null
+        };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
 
@@ -528,15 +534,29 @@ public sealed class WeatherPageTests
             Assert.Null(state.CurrentLocation);
             Assert.DoesNotContain("Непознат", js.SavedCities);
 
-            // The startup lookup must still be alive and apply the device location.
-            pending.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            // The startup lookup must still be alive and apply its own location.
+            pending.SetResult(deniedWithSavedCity
+                ? new DeviceLocation(0, 0, "denied")
+                : new DeviceLocation(45.123456, 12.345678, null, "София"));
             await rendering;
 
-            Assert.Equal(new WeatherState.Coordinates(45.123456, 12.345678), state.CurrentLocation);
-            Assert.Equal("София", state.City);
-            Assert.Equal("София", renderer.CityValue(page));
-            Assert.Contains((45.123456, 12.345678), weather.RequestedCoordinates);
+            if (deniedWithSavedCity)
+            {
+                Assert.Equal("Пловдив", state.City);
+                Assert.Equal("Пловдив", renderer.CityValue(page));
+            }
+            else
+            {
+                Assert.Equal(new WeatherState.Coordinates(45.123456, 12.345678), state.CurrentLocation);
+                Assert.Equal("София", state.City);
+                Assert.Equal("София", renderer.CityValue(page));
+                Assert.Contains((45.123456, 12.345678), weather.RequestedCoordinates);
+            }
+
             Assert.Equal(3, renderer.TabCount(page));
+
+            // The automatic forecast must not hide the failed search message.
+            Assert.Contains("Градът не е намерен.", renderer.Text(page));
             renderer.Close(page);
         });
     }
@@ -546,7 +566,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pending = new TaskCompletionSource<Weather.LocationResult>();
+        var pending = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pending.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -562,7 +582,7 @@ public sealed class WeatherPageTests
             Assert.Equal(["Plovdiv"], js.SavedCities);
 
             // The late automatic result must not take the selection back.
-            pending.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pending.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await rendering;
 
             Assert.Null(state.CurrentLocation);
@@ -575,11 +595,11 @@ public sealed class WeatherPageTests
     }
 
     [Fact]
-    public async Task LeavingFirstDeviceLookup_NextVisitFinishesLocationSetup()
+    public async Task LeavingFirstDeviceLookup_NextVisitCompletesTheSameRequest()
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pending = new TaskCompletionSource<Weather.LocationResult>();
+        var pending = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pending.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -590,29 +610,55 @@ public sealed class WeatherPageTests
             await WaitForAsync(() => js.Calls == 1);
             renderer.Close(page);
 
-            // Setup never completed, so the next visit must retry the whole lookup order.
+            // Setup never completed, so the next visit finishes the shared lookup.
             Assert.False(state.LocationAttempted);
 
-            js.PendingResult = null;
-            js.Result = new Weather.LocationResult(42.1, 24.7, null, "Варна");
-            var returnedPage = await renderer.OpenAsync();
+            var (returnedPage, returnedRendering) = renderer.BeginOpen();
+            await Task.Yield();
+            pending.SetResult(new DeviceLocation(42.1, 24.7, null, "Варна"));
+            await WaitForAsync(() => state.LocationAttempted);
+            await returnedRendering;
 
-            Assert.True(state.LocationAttempted);
-            Assert.Equal(2, js.Calls);
+            Assert.Equal(1, js.Calls);
             Assert.Equal("Варна", state.City);
             Assert.Equal(new WeatherState.Coordinates(42.1, 24.7), state.CurrentLocation);
             Assert.Equal((42.1, 24.7), weather.RequestedCoordinates[^1]);
             Assert.Equal("Варна", renderer.CityValue(returnedPage));
             Assert.Equal(3, renderer.TabCount(returnedPage));
-
-            // The abandoned page must ignore its late result.
-            pending.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "Пловдив"));
-            await Task.Delay(100);
-
-            Assert.Equal("Варна", state.City);
-            Assert.Equal("Варна", state.LastSummary!.Name);
-            Assert.DoesNotContain((45.123456, 12.345678), weather.RequestedCoordinates);
             renderer.Close(returnedPage);
+        });
+    }
+
+    [Fact]
+    public async Task NavigatingToForecastDuringStartupLookup_ReusesTheSameRequest()
+    {
+        var state = new WeatherState();
+        var weather = new WeatherServiceFake();
+        var pending = new TaskCompletionSource<DeviceLocation>();
+        var js = new LocationJsFake { PendingResult = pending.Task };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new WeatherRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var (home, _) = renderer.BeginOpen(typeof(Home));
+            await WaitForAsync(() => js.Calls == 1);
+
+            // Switching pages during the lookup must not start a second browser request.
+            renderer.Close(home);
+            var (page, rendering) = renderer.BeginOpen();
+            await Task.Yield();
+            pending.SetResult(new DeviceLocation(50.6326, 5.5797, null, "Liège"));
+            await WaitForAsync(() => state.LocationAttempted);
+            await rendering;
+
+            Assert.Equal(1, js.Calls);
+            Assert.Equal("Liège", state.City);
+            Assert.Equal(new WeatherState.Coordinates(50.6326, 5.5797), state.CurrentLocation);
+            Assert.Equal((50.6326, 5.5797), weather.RequestedCoordinates[^1]);
+            Assert.Equal("Liège", renderer.CityValue(page));
+            Assert.Equal(3, renderer.TabCount(page));
+            renderer.Close(page);
         });
     }
 
@@ -624,7 +670,7 @@ public sealed class WeatherPageTests
         weather.UnresolvedCities.Add("Атлантида");
         var js = new LocationJsFake
         {
-            Result = new Weather.LocationResult(0, 0, "denied"),
+            Result = new DeviceLocation(0, 0, "denied"),
             SavedCity = "Атлантида"
         };
         await using var services = CreateServices(state, weather, js);
@@ -650,33 +696,37 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pendingSofia = new TaskCompletionSource<WeatherForecast?>();
-        weather.NextForecast = pendingSofia.Task;
-        var js = new LocationJsFake { Result = new Weather.LocationResult(0, 0, "denied") };
+        var js = new LocationJsFake { Result = new DeviceLocation(0, 0, "denied") };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
 
         await renderer.Dispatcher.InvokeAsync(async () =>
         {
-            var (page, rendering) = renderer.BeginOpen();
-            await WaitForAsync(() => weather.RequestedDays.Count == 1);
+            // Startup completes first, so the location button is usable afterwards.
+            var page = await renderer.OpenAsync();
+            Assert.Equal("Sofia", state.City);
+
+            // Hold an older Sofia request open through a day change.
+            var pendingSofia = new TaskCompletionSource<WeatherForecast?>();
+            weather.NextForecast = pendingSofia.Task;
+            var olderRequest = renderer.ChangeDaysAsync(page, 5);
 
             // Device location wins while the older Sofia request is still running.
-            js.Result = new Weather.LocationResult(45.123456, 12.345678, null, "София");
+            js.Result = new DeviceLocation(45.123456, 12.345678, null, "София");
             await renderer.UseLocationAsync(page);
 
             Assert.Equal("София", state.LastSummary!.Name);
             Assert.Equal((45.123456, 12.345678), weather.RequestedCoordinates[^1]);
 
             pendingSofia.SetResult(null);
-            await rendering;
+            await olderRequest;
 
             // Trigger a render so a stale error would surface over the valid device forecast.
             await renderer.SelectFirstDayTabAsync(page);
 
             Assert.Equal("София", state.City);
             Assert.Equal("София", state.LastSummary!.Name);
-            Assert.Equal(3, renderer.TabCount(page));
+            Assert.Equal(5, renderer.TabCount(page));
             var text = renderer.Text(page);
             Assert.DoesNotContain("Градът не е намерен", text);
             Assert.DoesNotContain("Няма данни", text);
@@ -723,7 +773,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pending = new TaskCompletionSource<Weather.LocationResult>();
+        var pending = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pending.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -753,7 +803,7 @@ public sealed class WeatherPageTests
             Assert.Equal(["Plovdiv"], weather.RequestedCities);
             Assert.Equal([(42.7, 23.3)], weather.RequestedCoordinates);
 
-            pending.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pending.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await Task.Delay(100);
 
             Assert.Equal("Plovdiv", state.City);
@@ -810,7 +860,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pendingDevice = new TaskCompletionSource<Weather.LocationResult>();
+        var pendingDevice = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pendingDevice.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -826,7 +876,7 @@ public sealed class WeatherPageTests
             await WaitForAsync(() => weather.RequestedCities.Count == 1);
 
             // The device forecast for Sofia loads while the Plovdiv search is still pending.
-            pendingDevice.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pendingDevice.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await WaitForAsync(() => state.CurrentLocation is not null && state.LastSummary?.Name == "София");
 
             await renderer.SearchCityAsync(page, "София");
@@ -855,7 +905,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pendingDevice = new TaskCompletionSource<Weather.LocationResult>();
+        var pendingDevice = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pendingDevice.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -871,7 +921,7 @@ public sealed class WeatherPageTests
             await WaitForAsync(() => weather.RequestedCities.Count == 1);
 
             // The automatic forecast finishes first and must not unlock the day selector.
-            pendingDevice.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pendingDevice.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await rendering;
 
             Assert.Equal("София", state.LastSummary!.Name);
@@ -898,7 +948,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pendingDevice = new TaskCompletionSource<Weather.LocationResult>();
+        var pendingDevice = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pendingDevice.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -915,7 +965,7 @@ public sealed class WeatherPageTests
 
             // The automatic forecast fails while the manual search is still pending.
             weather.FailNextForecast = true;
-            pendingDevice.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pendingDevice.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await rendering;
 
             Assert.Contains("Няма данни за метеорологичната прогноза.", renderer.Text(page));
@@ -938,7 +988,7 @@ public sealed class WeatherPageTests
     {
         var state = new WeatherState();
         var weather = new WeatherServiceFake();
-        var pendingDevice = new TaskCompletionSource<Weather.LocationResult>();
+        var pendingDevice = new TaskCompletionSource<DeviceLocation>();
         var js = new LocationJsFake { PendingResult = pendingDevice.Task };
         await using var services = CreateServices(state, weather, js);
         await using var renderer = new WeatherRenderer(services);
@@ -956,7 +1006,7 @@ public sealed class WeatherPageTests
             // Device location returns Sofia while Sofia's forecast request is held open.
             var pendingSofiaForecast = new TaskCompletionSource<WeatherForecast?>();
             weather.NextForecast = pendingSofiaForecast.Task;
-            pendingDevice.SetResult(new Weather.LocationResult(45.123456, 12.345678, null, "София"));
+            pendingDevice.SetResult(new DeviceLocation(45.123456, 12.345678, null, "София"));
             await WaitForAsync(() => weather.RequestedDays.Count == 1);
 
             pendingMisspelled.SetResult(null);
@@ -976,6 +1026,87 @@ public sealed class WeatherPageTests
         });
     }
 
+    [Fact]
+    public async Task ForecastDuringPendingHomeLoad_UnresolvableSavedCity_FallsBackToSofia()
+    {
+        var state = new WeatherState();
+        var weather = new WeatherServiceFake();
+        weather.UnresolvedCities.Add("Liège");
+        var js = new LocationJsFake
+        {
+            Result = new DeviceLocation(0, 0, "denied"),
+            SavedCity = "Liège"
+        };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new WeatherRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            // Home put Liège in state and its city lookup is still running.
+            var pendingHomeLookup = new TaskCompletionSource<(double lat, double lon, string? name)?>();
+            weather.NextGeocode = pendingHomeLookup.Task;
+            var (home, homeRendering) = renderer.BeginOpen(typeof(Home));
+            await WaitForAsync(() => weather.RequestedCities.Count == 1);
+            Assert.Equal(["Liège"], weather.RequestedCities);
+            Assert.Equal("Liège", state.City);
+
+            renderer.Close(home);
+            var (page, _) = renderer.BeginOpen();
+            await WaitForAsync(() => state.City == "Sofia" && state.LastSummary is not null);
+
+            Assert.Equal(["Liège", "Liège", "Sofia"], weather.RequestedCities);
+            Assert.Equal(1, js.Calls);
+            Assert.Null(state.CurrentLocation);
+            Assert.Equal("Sofia", renderer.CityValue(page));
+            Assert.Equal(3, renderer.TabCount(page));
+            Assert.True(state.LocationAttempted);
+
+            pendingHomeLookup.SetResult(null);
+            await homeRendering;
+            Assert.Equal("Sofia", state.City);
+            renderer.Close(page);
+        });
+    }
+
+    [Fact]
+    public async Task StartupLookupPending_DisablesLocationButtonOnly_ThenFallsBackToSavedCity()
+    {
+        var state = new WeatherState();
+        var weather = new WeatherServiceFake();
+        var pendingDevice = new TaskCompletionSource<DeviceLocation>();
+        var js = new LocationJsFake
+        {
+            PendingResult = pendingDevice.Task,
+            SavedCity = "Пловдив"
+        };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new WeatherRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var (page, rendering) = renderer.BeginOpen();
+            await WaitForAsync(() => js.Calls == 1);
+
+            Assert.True(renderer.LocationButtonDisabled(page));
+            Assert.False(renderer.CityInputDisabled(page));
+
+            // A click queued before the button disabled itself must not start a second request.
+            var queuedClick = renderer.UseLocationAsync(page);
+
+            pendingDevice.SetResult(new DeviceLocation(0, 0, "denied"));
+            await rendering;
+            await queuedClick;
+
+            Assert.Equal("Пловдив", state.City);
+            Assert.Equal(["Пловдив"], weather.RequestedCities);
+            Assert.Equal(1, js.Calls);
+            Assert.False(renderer.LocationButtonDisabled(page));
+            Assert.Equal(3, renderer.TabCount(page));
+            Assert.True(state.LocationAttempted);
+            renderer.Close(page);
+        });
+    }
+
     static async Task WaitForAsync(Func<bool> condition)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -987,12 +1118,19 @@ public sealed class WeatherPageTests
         }
     }
 
+    sealed class TestNavigationManager : NavigationManager
+    {
+        public TestNavigationManager() => Initialize("https://localhost/", "https://localhost/");
+    }
+
     static ServiceProvider CreateServices(WeatherState state, WeatherServiceFake weather, LocationJsFake? js = null)
         => new ServiceCollection()
             .AddLogging()
             .AddSingleton(state)
+            .AddSingleton<WeatherLocationStartup>()
             .AddSingleton<IWeatherService>(weather)
             .AddSingleton<IJSRuntime>(js ?? new LocationJsFake())
+            .AddSingleton<NavigationManager>(new TestNavigationManager())
             .BuildServiceProvider();
 
     static WeatherState.Summary CreateStoredSummary(string name)
@@ -1015,8 +1153,8 @@ public sealed class WeatherPageTests
 
     sealed class LocationJsFake : IJSRuntime
     {
-        public Weather.LocationResult Result { get; set; } = new(45.123456, 12.345678, null, "София");
-        public Task<Weather.LocationResult>? PendingResult { get; set; }
+        public DeviceLocation Result { get; set; } = new(45.123456, 12.345678, null, "София");
+        public Task<DeviceLocation>? PendingResult { get; set; }
         public string? SavedCity { get; set; }
         public int Calls { get; private set; }
         public int SavedCityReads { get; private set; }
@@ -1030,6 +1168,11 @@ public sealed class WeatherPageTests
 
         public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
+            if (identifier == "weatherForecast.getCurrentHourKey")
+            {
+                return (TValue)(object)"2026-09-06T14";
+            }
+
             if (identifier == "weatherForecast.showCurrentHour")
             {
                 HourScrollCalls++;
@@ -1141,9 +1284,11 @@ public sealed class WeatherPageTests
         }
 
         // Lets a test drive the page while the first render is still waiting for a pending JS call.
-        public (int Id, Task Rendering) BeginOpen()
+        public (int Id, Task Rendering) BeginOpen() => BeginOpen(typeof(Weather));
+
+        public (int Id, Task Rendering) BeginOpen(Type componentType)
         {
-            var id = AssignRootComponentId(InstantiateComponent(typeof(Weather)));
+            var id = AssignRootComponentId(InstantiateComponent(componentType));
             var rendering = RenderRootComponentAsync(id);
             return (id, rendering);
         }
@@ -1209,6 +1354,14 @@ public sealed class WeatherPageTests
 
         public bool DaySelectorDisabled(int id)
             => SelectAttributes(id).Any(frame => frame.AttributeName == "disabled" && frame.AttributeValue is true);
+
+        public bool LocationButtonDisabled(int id)
+            => ElementAttributes(id, "button", "location-button")
+                .Any(frame => frame.AttributeName == "disabled" && frame.AttributeValue is true);
+
+        public bool CityInputDisabled(int id)
+            => ElementAttributes(id, "input")
+                .Any(frame => frame.AttributeName == "disabled" && frame.AttributeValue is true);
 
         public string CityValue(int id)
             => ElementAttributes(id, "input").Single(frame => frame.AttributeName == "value").AttributeValue.ToString()!;

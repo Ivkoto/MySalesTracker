@@ -37,6 +37,7 @@ builder.Services.AddServerSideBlazor(options =>
 builder.Services.AddInfrastructureServices(builder.Configuration, builder.Environment);
 builder.Services.AddApplicationServices();
 builder.Services.AddScoped<WeatherState>();
+builder.Services.AddScoped<WeatherLocationStartup>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddMemoryCache();
 
