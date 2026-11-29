@@ -123,6 +123,44 @@ public sealed class WeatherPageTests
     }
 
     [Fact]
+    public async Task DeniedLocation_WithPendingFailedSearch_UsesSofiaDefault()
+    {
+        const string misspelledCity = "Plovdvi";
+        var state = new WeatherState();
+        var weather = new WeatherServiceFake();
+        weather.UnresolvedCities.Add(misspelledCity);
+        var pendingDevice = new TaskCompletionSource<DeviceLocation>();
+        var js = new LocationJsFake { PendingResult = pendingDevice.Task };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new WeatherRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var (page, rendering) = renderer.BeginOpen();
+            await WaitForAsync(() => js.Calls == 1);
+
+            var pendingSearch = new TaskCompletionSource<(double lat, double lon, string? name)?>();
+            weather.NextGeocode = pendingSearch.Task;
+            var search = await renderer.BeginSearchCityAsync(page, misspelledCity);
+            await WaitForAsync(() => weather.RequestedCities.Count == 1);
+
+            pendingDevice.SetResult(new DeviceLocation(0, 0, "denied"));
+            await WaitForAsync(() => weather.RequestedCities.Count == 2);
+            await rendering;
+            pendingSearch.SetResult(null);
+            await search;
+
+            Assert.Equal([misspelledCity, "Sofia"], weather.RequestedCities);
+            Assert.Equal("Sofia", state.City);
+            Assert.Equal("Sofia", state.LastSummary?.Name);
+            Assert.Equal("Sofia", renderer.CityValue(page));
+            Assert.Equal(3, renderer.TabCount(page));
+            Assert.Contains("Градът не е намерен.", renderer.Text(page));
+            renderer.Close(page);
+        });
+    }
+
+    [Fact]
     public async Task CachedForecast_DoesNotSkipDeviceLocationCheck()
     {
         var state = new WeatherState();

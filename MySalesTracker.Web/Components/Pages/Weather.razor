@@ -310,7 +310,17 @@
                 return;
             }
 
-            if (Startup.Apply(initial))
+            if (initial.Source == InitialLocationSource.Default)
+            {
+                // A pending manual search may have changed the input while startup was waiting.
+                city = WeatherState.DefaultCity;
+                if (State.City != city || State.CurrentLocation is not null)
+                {
+                    Startup.UseDefaultCity();
+                    summary = null;
+                }
+            }
+            else if (Startup.Apply(initial))
             {
                 city = State.City;
                 summary = null;

@@ -2,6 +2,7 @@
 @attribute [Authorize]
 
 @inject EventService EventSvc
+@inject IJSRuntime JS
 
 <div class="events-page-header">
     <h2>Събития</h2>
@@ -47,7 +48,7 @@
 <section class="events-list" aria-label="Списък със събития">
     @foreach (var b in events)
     {
-        var isExpanded = expandedEventIds.Contains(b.EventId);
+        var isExpanded = expandedEventId == b.EventId;
         var orderedDays = b.Days.OrderBy(x => x.Date).ToList();
         var eventDaysRegionId = $"event-days-{b.EventId}";
 
@@ -91,6 +92,7 @@
 </section>
 
 @code {
+  const string ExpandedEventStorageKey = "events.expandedEventId";
   static readonly PriceList[] PriceListOrder = [PriceList.BG, PriceList.EU];
 
   string name = $"Базар {DateOnly.FromDateTime(DateTime.Today)}";
@@ -103,20 +105,25 @@
   ElementReference nameInput;
   bool showCreateForm;
   bool focusName;
-  HashSet<int> expandedEventIds = new();
+  int? expandedEventId;
+  bool restoreExpandedEventOnRender;
+  bool eventToggled;
   bool CanSubmit => showCreateForm && !string.IsNullOrWhiteSpace(name) && start <= end;
 
   protected override async Task OnInitializedAsync()
   {
     events = await EventSvc.GetAllEventsAsync();
-    expandedEventIds = events
-      .Take(2)
-      .Select(e => e.EventId)
-      .ToHashSet();
+    restoreExpandedEventOnRender = events.Count > 0;
   }
 
   protected override async Task OnAfterRenderAsync(bool firstRender)
   {
+    if (restoreExpandedEventOnRender)
+    {
+      restoreExpandedEventOnRender = false;
+      await RestoreExpandedEventAsync();
+    }
+
     if (focusName && showCreateForm)
     {
       focusName = false;
@@ -173,10 +180,6 @@
 
     var savedEvent = result.Data!;
     events.Insert(0, savedEvent);
-    expandedEventIds = events
-      .Take(2)
-      .Select(e => e.EventId)
-      .ToHashSet();
 
         /* TODO: @IvayloK - replace the lines above if you need to reload all the events and keep the data updated on all the devices
         in cases where other users might have created events simultaneously. This come along with creating of a new SignalR notification
@@ -190,11 +193,41 @@
     errorMessage = null;
   }
 
-  void ToggleEventDays(int eventId)
+  async Task RestoreExpandedEventAsync()
   {
-    if (!expandedEventIds.Remove(eventId))
+    try
     {
-      expandedEventIds.Add(eventId);
+      var savedId = await JS.InvokeAsync<string?>("sessionStorage.getItem", ExpandedEventStorageKey);
+      if (!eventToggled && int.TryParse(savedId, out var eventId) && events.Any(e => e.EventId == eventId))
+      {
+        expandedEventId = eventId;
+        StateHasChanged();
+      }
+    }
+    catch (Exception ex) when (ex is JSException or JSDisconnectedException or OperationCanceledException)
+    {
+      // The cards can still be opened manually when session storage is unavailable.
+    }
+  }
+
+  async Task ToggleEventDays(int eventId)
+  {
+    eventToggled = true;
+    expandedEventId = expandedEventId == eventId ? null : eventId;
+    try
+    {
+      if (expandedEventId is int openId)
+      {
+        await JS.InvokeVoidAsync("sessionStorage.setItem", ExpandedEventStorageKey, openId.ToString(CultureInfo.InvariantCulture));
+      }
+      else
+      {
+        await JS.InvokeVoidAsync("sessionStorage.removeItem", ExpandedEventStorageKey);
+      }
+    }
+    catch (Exception ex) when (ex is JSException or JSDisconnectedException or OperationCanceledException)
+    {
+      // The current selection can still be used on this page.
     }
   }
 
