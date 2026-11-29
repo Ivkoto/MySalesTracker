@@ -42,8 +42,11 @@ public sealed class HomePageTests
                 "Ще се работи! Отвори събитията.",
                 renderer.RootAttributeValues(page, "aria-label"));
             Assert.Equal(["events", "weather"], renderer.RootAttributeValues(page, "href"));
-            Assert.Equal(["Sofia"], weather.RequestedCities);
+            Assert.Empty(weather.RequestedCities);
+            Assert.Equal([(45.123456, 12.345678)], weather.RequestedCoordinates);
             Assert.Equal([1], weather.RequestedDays);
+            Assert.Equal("София", state.City);
+            Assert.True(state.LocationAttempted);
         });
     }
 
@@ -67,7 +70,12 @@ public sealed class HomePageTests
                     .ToList())],
             new WeatherState.CurrentCondition(ForecastDate.AddHours(10), 21.5, 0)));
         var weather = new WeatherServiceFake();
-        await using var services = CreateServices(state, weather);
+        var js = new CurrentHourJsFake
+        {
+            DeviceResult = new DeviceLocation(0, 0, "denied"),
+            SavedCity = "Plovdiv"
+        };
+        await using var services = CreateServices(state, weather, js);
         await using var renderer = new HomeRenderer(services);
 
         await renderer.Dispatcher.InvokeAsync(async () =>
@@ -99,7 +107,8 @@ public sealed class HomePageTests
             var returnedPage = await renderer.OpenAsync();
 
             Assert.Contains("София", renderer.Text(returnedPage));
-            Assert.Equal(["Sofia"], weather.RequestedCities);
+            Assert.Empty(weather.RequestedCities);
+            Assert.Equal([(45.123456, 12.345678)], weather.RequestedCoordinates);
             Assert.Equal([1], weather.RequestedDays);
             Assert.NotNull(state.LastSummary);
             Assert.Single(state.LastSummary.Days);
@@ -129,7 +138,12 @@ public sealed class HomePageTests
             CachedAtUtc = DateTimeOffset.UtcNow.AddHours(-1)
         });
         var weather = new WeatherServiceFake();
-        await using var services = CreateServices(state, weather);
+        var js = new CurrentHourJsFake
+        {
+            DeviceResult = new DeviceLocation(0, 0, "denied"),
+            SavedCity = "Plovdiv"
+        };
+        await using var services = CreateServices(state, weather, js);
         await using var renderer = new HomeRenderer(services);
 
         await renderer.Dispatcher.InvokeAsync(async () =>
@@ -169,7 +183,8 @@ public sealed class HomePageTests
             new WeatherState.CurrentCondition(previousHour, 99, 1),
             "Etc/UTC"));
         var weather = new WeatherServiceFake();
-        await using var services = CreateServices(state, weather);
+        var js = new CurrentHourJsFake { DeviceResult = new DeviceLocation(0, 0, "denied") };
+        await using var services = CreateServices(state, weather, js);
         await using var renderer = new HomeRenderer(services);
 
         await renderer.Dispatcher.InvokeAsync(async () =>
@@ -184,12 +199,102 @@ public sealed class HomePageTests
         });
     }
 
-    static ServiceProvider CreateServices(WeatherState state, WeatherServiceFake weather)
+    [Fact]
+    public async Task OpeningHome_UsesDeviceLocationAndIgnoresCachedForecast()
+    {
+        var state = new WeatherState();
+        state.Store(new WeatherState.Summary(
+            "София",
+            42.7,
+            23.3,
+            [new WeatherState.DaySummary(
+                DateOnly.FromDateTime(ForecastDate),
+                CreateHours()
+                    .Select(hour => new WeatherState.HourEntry(
+                        hour.Time,
+                        hour.Temperature,
+                        hour.WindSpeed,
+                        hour.PrecipitationProbability,
+                        hour.Precipitation))
+                    .ToList())],
+            new WeatherState.CurrentCondition(ForecastDate.AddHours(10), 21.5, 0)));
+        var weather = new WeatherServiceFake();
+        var js = new CurrentHourJsFake { DeviceResult = new DeviceLocation(50.6326, 5.5797, null, "Liège") };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new HomeRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var page = await renderer.OpenAsync();
+            var text = renderer.Text(page);
+
+            Assert.Contains("Liège", text);
+            Assert.DoesNotContain("София", text);
+            Assert.Empty(weather.RequestedCities);
+            Assert.Equal([(50.6326, 5.5797)], weather.RequestedCoordinates);
+            Assert.Equal([1], weather.RequestedDays);
+            Assert.Equal("Liège", state.City);
+            Assert.Equal(new WeatherState.Coordinates(50.6326, 5.5797), state.CurrentLocation);
+            Assert.True(state.LocationAttempted);
+            Assert.Equal(1, js.DeviceCalls);
+        });
+    }
+
+    [Fact]
+    public async Task OpeningHome_DeviceDenied_UsesSavedCity()
+    {
+        var state = new WeatherState();
+        var weather = new WeatherServiceFake();
+        var js = new CurrentHourJsFake
+        {
+            DeviceResult = new DeviceLocation(0, 0, "denied"),
+            SavedCity = "Пловдив"
+        };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new HomeRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var page = await renderer.OpenAsync();
+
+            Assert.Equal(["Пловдив"], weather.RequestedCities);
+            Assert.Equal([1], weather.RequestedDays);
+            Assert.Null(state.CurrentLocation);
+            Assert.Equal("Пловдив", state.City);
+            Assert.True(state.LocationAttempted);
+            Assert.Equal(1, js.DeviceCalls);
+            Assert.Equal(1, js.SavedCityReads);
+        });
+    }
+
+    [Fact]
+    public async Task OpeningHome_DeviceDeniedWithoutSavedCity_UsesSofia()
+    {
+        var state = new WeatherState();
+        var weather = new WeatherServiceFake();
+        var js = new CurrentHourJsFake { DeviceResult = new DeviceLocation(0, 0, "denied") };
+        await using var services = CreateServices(state, weather, js);
+        await using var renderer = new HomeRenderer(services);
+
+        await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var page = await renderer.OpenAsync();
+
+            Assert.Equal(["Sofia"], weather.RequestedCities);
+            Assert.Null(state.CurrentLocation);
+            Assert.Equal("Sofia", state.City);
+            Assert.True(state.LocationAttempted);
+            Assert.Equal(1, js.DeviceCalls);
+        });
+    }
+
+    static ServiceProvider CreateServices(WeatherState state, WeatherServiceFake weather, CurrentHourJsFake? js = null)
         => new ServiceCollection()
             .AddLogging()
             .AddSingleton(state)
+            .AddSingleton<WeatherLocationStartup>()
             .AddSingleton<IWeatherService>(weather)
-            .AddSingleton<IJSRuntime>(new CurrentHourJsFake())
+            .AddSingleton<IJSRuntime>(js ?? new CurrentHourJsFake())
             .AddSingleton<NavigationManager>(new TestNavigationManager())
             .BuildServiceProvider();
 
@@ -207,6 +312,7 @@ public sealed class HomePageTests
     {
         public List<string> RequestedCities { get; } = [];
         public List<int> RequestedDays { get; } = [];
+        public List<(double Lat, double Lon)> RequestedCoordinates { get; } = [];
 
         public Task<(double lat, double lon, string? name)?> FetchGeocode(string city, string? language = "bg")
         {
@@ -217,6 +323,7 @@ public sealed class HomePageTests
         public Task<WeatherForecast?> GetForecast(double lat, double lon, int forecastDays = 7)
         {
             RequestedDays.Add(forecastDays);
+            RequestedCoordinates.Add((lat, lon));
             return Task.FromResult<WeatherForecast?>(new WeatherForecast(
                 CreateHours(),
                 new CurrentWeather(ForecastDate.AddHours(14), 24, 0.4),
@@ -226,6 +333,11 @@ public sealed class HomePageTests
 
     sealed class CurrentHourJsFake : IJSRuntime
     {
+        public DeviceLocation DeviceResult { get; set; } = new(45.123456, 12.345678, null, "София");
+        public string? SavedCity { get; set; }
+        public int DeviceCalls { get; private set; }
+        public int SavedCityReads { get; private set; }
+
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
             => InvokeAsync<TValue>(identifier, CancellationToken.None, args);
 
@@ -234,8 +346,20 @@ public sealed class HomePageTests
             CancellationToken cancellationToken,
             object?[]? args)
         {
-            Assert.Equal("weatherForecast.getCurrentHourKey", identifier);
-            return ValueTask.FromResult((TValue)(object)$"{ForecastDate:yyyy-MM-dd}T14");
+            if (identifier == "weatherForecast.getCurrentHourKey")
+            {
+                return ValueTask.FromResult((TValue)(object)$"{ForecastDate:yyyy-MM-dd}T14");
+            }
+
+            if (identifier == "weatherLocation.getSavedCity")
+            {
+                SavedCityReads++;
+                return ValueTask.FromResult((TValue)(object?)SavedCity!);
+            }
+
+            Assert.Equal("weatherLocation.getCurrent", identifier);
+            DeviceCalls++;
+            return ValueTask.FromResult((TValue)(object)DeviceResult);
         }
     }
 

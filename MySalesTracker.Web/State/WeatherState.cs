@@ -2,11 +2,17 @@ namespace MySalesTracker.Web.State;
 
 public sealed class WeatherState
 {
+    public const string DefaultCity = "Sofia";
+
     static readonly TimeSpan ForecastCacheLifetime = TimeSpan.FromMinutes(15);
 
-    public string City { get; set; } = "Sofia";
+    public string City { get; set; } = DefaultCity;
     public int DisplayDays { get; set; } = 3;
     public Coordinates? CurrentLocation { get; set; }
+
+    // Setup runs once per app session and completes only when a location is accepted,
+    // so leaving during the first lookup lets the next page finish the selection.
+    public bool LocationAttempted { get; set; }
 
     public record Coordinates(double Latitude, double Longitude);
 

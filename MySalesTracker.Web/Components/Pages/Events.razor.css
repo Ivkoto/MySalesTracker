@@ -1,9 +1,3 @@
-.current-day-highlight {
-    background-color: #d8f7dc;
-    border-color: #5cbf69;
-    color: #146c2e;
-}
-
 .events-page-header {
     display: flex;
     align-items: center;
@@ -143,6 +137,13 @@
     display: block;
 }
 
+.event-card-dates .event-card-price-list {
+    margin-top: 0.2rem;
+    color: #1769aa;
+    font-size: 0.78rem;
+    font-weight: 700;
+}
+
 .event-card-actions {
     display: flex;
     align-items: center;
@@ -188,6 +189,12 @@
 .event-day-item:focus {
     border-color: #8bbbe8;
     background-color: #f2f8fd;
+}
+
+.event-day-item.current-day-highlight {
+    background-color: #d8f7dc;
+    border-color: #5cbf69;
+    color: #146c2e;
 }
 
 @media (min-width: 576px) {

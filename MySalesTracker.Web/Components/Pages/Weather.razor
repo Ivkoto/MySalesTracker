@@ -3,6 +3,7 @@
 @implements IDisposable
 
 @inject WeatherState State
+@inject WeatherLocationStartup Startup
 @inject IWeatherService WeatherSvc
 @inject IJSRuntime JS
 
@@ -34,7 +35,7 @@
         <button type="button" class="location-button @(State.CurrentLocation is not null ? "location-button-active" : null)"
                 aria-label="Използвай текущото ми местоположение"
                 title="Използвай текущото ми местоположение"
-                disabled="@IsBusy" aria-busy="@isLocating" @onclick="UseCurrentLocation">
+                disabled="@(IsBusy || isStartupPending)" aria-busy="@isLocating" @onclick="UseCurrentLocation">
             @if (isLocating)
             {
                 <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
@@ -75,9 +76,9 @@
     </button>
 </form>
 
-@if (error is not null)
+@if ((searchError ?? error) is { } visibleError)
 {
-    <div class="alert alert-danger weather-alert" role="alert">@error</div>
+    <div class="alert alert-danger weather-alert" role="alert">@visibleError</div>
 }
 
 @if (summary is not null && SelectedDay is { } selectedDay)
@@ -190,6 +191,8 @@
 
     string city = "Sofia";
     string? error;
+    // A failed manual search outlives the automatic forecast that follows it.
+    string? searchError;
     int displayDays
     {
         get => State.DisplayDays;
@@ -198,12 +201,14 @@
     int selectedDayIndex;
     bool isLoading;
     bool isLocating;
+    bool isSearching;
+    bool isStartupPending;
     bool isDisposed;
     bool shouldPositionHourlyForecast;
+    int selectionVersion;
+    int searchRequestId;
     ElementReference hourlyScroller;
-    bool IsBusy => isLoading || isLocating;
-
-    public sealed record LocationResult(double Latitude, double Longitude, string? Error, string? City = null);
+    bool IsBusy => isLoading || isLocating || isSearching;
 
     sealed record HourEntry(DateTime Time, double Temp, double Wind, int Prob, double Mm);
 
@@ -261,11 +266,21 @@
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (firstRender && summary is null)
+        if (firstRender)
         {
-            await Load();
-            StateHasChanged();
-            return;
+            if (!Startup.IsComplete)
+            {
+                await TryInitialLocation();
+            }
+            else if (summary is null)
+            {
+                await Load();
+                if (!isDisposed)
+                {
+                    StateHasChanged();
+                }
+                return;
+            }
         }
 
         if (shouldPositionHourlyForecast && summary is not null)
@@ -280,14 +295,87 @@
         }
     }
 
-    async Task UseCurrentLocation()
+    async Task TryInitialLocation()
     {
-        error = null;
-        isLocating = true;
+        var version = ++selectionVersion;
+        // Only the location button is disabled: a city search may still be started meanwhile.
+        isStartupPending = true;
+        StateHasChanged();
         try
         {
-            var location = await JS.InvokeAsync<LocationResult>("weatherLocation.getCurrent");
-            if (isDisposed)
+            var initial = await Startup.ResolveAsync();
+
+            if (isDisposed || version != selectionVersion)
+            {
+                return;
+            }
+
+            if (initial.Source == InitialLocationSource.Default)
+            {
+                // A pending manual search may have changed the input while startup was waiting.
+                city = WeatherState.DefaultCity;
+                if (State.City != city || State.CurrentLocation is not null)
+                {
+                    Startup.UseDefaultCity();
+                    summary = null;
+                }
+            }
+            else if (Startup.Apply(initial))
+            {
+                city = State.City;
+                summary = null;
+            }
+
+            if (summary is null && !await Load() && initial.Source == InitialLocationSource.SavedCity)
+            {
+                if (isDisposed || version != selectionVersion)
+                {
+                    return;
+                }
+
+                // The saved city cannot be resolved; the Sofia default is the last resort.
+                Startup.UseDefaultCity();
+                city = State.City;
+                summary = null;
+                await Load();
+            }
+
+            if (isDisposed || version != selectionVersion)
+            {
+                return;
+            }
+
+            if (summary is not null)
+            {
+                Startup.MarkComplete();
+            }
+        }
+        finally
+        {
+            isStartupPending = false;
+            if (!isDisposed)
+            {
+                StateHasChanged();
+            }
+        }
+    }
+
+    async Task UseCurrentLocation()
+    {
+        if (isStartupPending)
+        {
+            // The automatic lookup already owns the browser request and decides the location.
+            return;
+        }
+
+        searchError = null;
+        error = null;
+        isLocating = true;
+        var version = ++selectionVersion;
+        try
+        {
+            var location = await JS.InvokeAsync<DeviceLocation>("weatherLocation.getCurrent");
+            if (isDisposed || version != selectionVersion)
             {
                 return;
             }
@@ -311,6 +399,7 @@
             State.City = city = location.City!.Trim();
             State.Store(null);
             summary = null;
+            Startup.MarkComplete();
             await Load();
         }
         catch (JSException)
@@ -329,6 +418,9 @@
 
     async Task SearchCity()
     {
+        // A new manual attempt replaces any message from the previous one.
+        searchError = null;
+
         city = city.Trim();
         if (string.IsNullOrWhiteSpace(city))
         {
@@ -336,23 +428,80 @@
             return;
         }
 
-        if (State.CurrentLocation is not null && string.Equals(State.City, city, StringComparison.OrdinalIgnoreCase))
+        var requestedCity = city;
+
+        // A search for the detected city keeps its exact device coordinates.
+        var detectedLocation = State.CurrentLocation is not null
+            && string.Equals(State.City, requestedCity, StringComparison.OrdinalIgnoreCase)
+                ? State.CurrentLocation
+                : null;
+
+        // Resolve every manual forecast through the same flow. A failed search must leave
+        // the automatic device or saved-city lookup running, so only a successful search
+        // advances selectionVersion.
+        var requestId = ++searchRequestId;
+        var requestedDays = Math.Clamp(displayDays, 1, MaxForecastDays);
+        isLoading = true;
+        isSearching = true;
+        error = null;
+        StateHasChanged();
+
+        Summary? found = null;
+        WeatherState.CurrentCondition? current = null;
+        string? failure = null;
+        try
         {
-            await Load();
+            var fetched = await FetchSummaryAsync(requestedCity, detectedLocation, requestedDays);
+            found = fetched.Summary;
+            current = fetched.Current;
+            failure = fetched.Error;
+        }
+        catch
+        {
+            failure = "Прогнозата не можа да бъде заредена.";
+        }
+        finally
+        {
+            isLoading = false;
+            if (requestId == searchRequestId)
+            {
+                // A superseded search must not unlock the page while the latest one is pending.
+                isSearching = false;
+            }
+        }
+
+        if (isDisposed || requestId != searchRequestId)
+        {
+            // Only the latest search on a live page may show an error, commit, or save the city.
             return;
         }
 
-        if (State.CurrentLocation is not null || State.City != city)
+        if (found is null)
         {
-            State.Store(null);
-            summary = null;
+            searchError = failure;
+            // Keep the current selection; only restore the input text to it.
+            if (!string.IsNullOrWhiteSpace(State.City))
+            {
+                city = State.City;
+            }
+            StateHasChanged();
+            return;
         }
-        State.CurrentLocation = null;
-        await Load();
+
+        // A successful manual search supersedes any lookup that was still in flight.
+        selectionVersion++;
+        Startup.MarkComplete();
+        State.CurrentLocation = detectedLocation;
+        State.City = city = requestedCity;
+        error = null;
+        CommitSummary(found, current);
+        await Startup.RememberCityAsync(requestedCity);
+        StateHasChanged();
     }
 
-    async Task Load()
+    async Task<bool> Load()
     {
+        var version = selectionVersion;
         error = null;
         var requestedLocation = State.CurrentLocation;
 
@@ -362,7 +511,7 @@
             if (string.IsNullOrWhiteSpace(city))
             {
                 error = "Трябва да бъде въведен град.";
-                return;
+                return false;
             }
             State.City = city;
         }
@@ -380,109 +529,136 @@
         StateHasChanged();
         try
         {
-            var geo = requestedLocation is null
-                ? await WeatherSvc.FetchGeocode(requestedCity)
-                : (requestedLocation.Latitude, requestedLocation.Longitude, requestedCity);
+            var fetched = await FetchSummaryAsync(requestedCity, requestedLocation, requestedDays);
 
-            if (geo is null)
-            {
-                error = "Градът не е намерен.";
-                return;
-            }
-
-            var (lat, lon, name) = geo.Value;
-            var forecast = await WeatherSvc.GetForecast(lat, lon, requestedDays);
-
-            if (forecast?.Hours is null || forecast.Hours.Count == 0)
-            {
-                error = "Няма данни за метеорологичната прогноза.";
-                return;
-            }
-
-            var maxHours = Math.Min(requestedDays * HoursPerDay, forecast.Hours.Count);
-            var parsedHours = new List<(DateTime Date, HourEntry Hour)>();
-
-            for (var i = 0; i < maxHours; i++)
-            {
-                var hour = forecast.Hours[i];
-                parsedHours.Add((
-                    hour.Time.Date,
-                    new HourEntry(
-                        hour.Time,
-                        hour.Temperature,
-                        hour.WindSpeed,
-                        hour.PrecipitationProbability,
-                        hour.Precipitation)));
-            }
-
-            if (parsedHours.Count == 0)
-            {
-                error = "Няма налични метеорологични данни.";
-                return;
-            }
-
-            var daySummaries = parsedHours
-                .GroupBy(entry => entry.Date)
-                .OrderBy(group => group.Key)
-                .Take(requestedDays)
-                .Select(group => new DayForecast(
-                    DateOnly.FromDateTime(group.Key),
-                    group.Select(entry => entry.Hour).ToList()))
-                .ToList();
-
-            if (daySummaries.Count == 0)
-            {
-                error = "Няма налични метеорологични данни.";
-                return;
-            }
-
-            if (isDisposed || State.City != requestedCity || State.DisplayDays != requestedDays
+            // A request that no longer matches the current selection must not show an error or commit.
+            if (isDisposed || version != selectionVersion
+                || State.City != requestedCity || State.DisplayDays != requestedDays
                 || State.CurrentLocation != requestedLocation)
             {
-                return;
+                return false;
             }
 
-            summary = new Summary(
-                name ?? requestedCity,
-                lat,
-                lon,
-                daySummaries,
-                forecast.Current?.Time,
-                forecast.TimeZone);
-            selectedDayIndex = 0;
-            shouldPositionHourlyForecast = true;
+            if (fetched.Summary is null)
+            {
+                error = fetched.Error;
+                return false;
+            }
 
-            State.Store(
-                new WeatherState.Summary(
-                    summary.Name,
-                    summary.Lat,
-                    summary.Lon,
-                    daySummaries
-                        .Select(day => new WeatherState.DaySummary(
-                            day.Date,
-                            day.Hours.Select(hour => new WeatherState.HourEntry(
-                                hour.Time,
-                                hour.Temp,
-                                hour.Wind,
-                                hour.Prob,
-                                hour.Mm)).ToList()))
-                        .ToList(),
-                    forecast.Current is null
-                        ? null
-                        : new WeatherState.CurrentCondition(
-                            forecast.Current.Time,
-                            forecast.Current.Temperature,
-                            forecast.Current.Rainfall),
-                    forecast.TimeZone));
+            CommitSummary(fetched.Summary, fetched.Current);
+            return true;
         }
         catch
         {
-            error = "Прогнозата не можа да бъде заредена.";
+            if (!isDisposed && version == selectionVersion)
+            {
+                error = "Прогнозата не можа да бъде заредена.";
+            }
+            return false;
         }
         finally
         {
             isLoading = false;
         }
+    }
+
+    async Task<(Summary? Summary, WeatherState.CurrentCondition? Current, string? Error)> FetchSummaryAsync(
+        string requestedCity,
+        WeatherState.Coordinates? requestedLocation,
+        int requestedDays)
+    {
+        var geo = requestedLocation is null
+            ? await WeatherSvc.FetchGeocode(requestedCity)
+            : (requestedLocation.Latitude, requestedLocation.Longitude, requestedCity);
+
+        if (geo is null)
+        {
+            return (null, null, "Градът не е намерен.");
+        }
+
+        var (lat, lon, name) = geo.Value;
+        var forecast = await WeatherSvc.GetForecast(lat, lon, requestedDays);
+
+        if (forecast?.Hours is null || forecast.Hours.Count == 0)
+        {
+            return (null, null, "Няма данни за метеорологичната прогноза.");
+        }
+
+        var maxHours = Math.Min(requestedDays * HoursPerDay, forecast.Hours.Count);
+        var parsedHours = new List<(DateTime Date, HourEntry Hour)>();
+
+        for (var i = 0; i < maxHours; i++)
+        {
+            var hour = forecast.Hours[i];
+            parsedHours.Add((
+                hour.Time.Date,
+                new HourEntry(
+                    hour.Time,
+                    hour.Temperature,
+                    hour.WindSpeed,
+                    hour.PrecipitationProbability,
+                    hour.Precipitation)));
+        }
+
+        if (parsedHours.Count == 0)
+        {
+            return (null, null, "Няма налични метеорологични данни.");
+        }
+
+        var daySummaries = parsedHours
+            .GroupBy(entry => entry.Date)
+            .OrderBy(group => group.Key)
+            .Take(requestedDays)
+            .Select(group => new DayForecast(
+                DateOnly.FromDateTime(group.Key),
+                group.Select(entry => entry.Hour).ToList()))
+            .ToList();
+
+        if (daySummaries.Count == 0)
+        {
+            return (null, null, "Няма налични метеорологични данни.");
+        }
+
+        return (
+            new Summary(
+                name ?? requestedCity,
+                lat,
+                lon,
+                daySummaries,
+                forecast.Current?.Time,
+                forecast.TimeZone),
+            forecast.Current is null
+                ? null
+                : new WeatherState.CurrentCondition(
+                    forecast.Current.Time,
+                    forecast.Current.Temperature,
+                    forecast.Current.Rainfall),
+            null);
+    }
+
+    void CommitSummary(Summary loaded, WeatherState.CurrentCondition? current)
+    {
+        summary = loaded;
+        selectedDayIndex = 0;
+        shouldPositionHourlyForecast = true;
+
+        State.Store(
+            new WeatherState.Summary(
+                loaded.Name,
+                loaded.Lat,
+                loaded.Lon,
+                loaded.Days
+                    .Select(day => new WeatherState.DaySummary(
+                        day.Date,
+                        day.Hours.Select(hour => new WeatherState.HourEntry(
+                            hour.Time,
+                            hour.Temp,
+                            hour.Wind,
+                            hour.Prob,
+                            hour.Mm)).ToList()))
+                    .ToList(),
+                current,
+                loaded.TimeZone));
     }
 
     public void Dispose() => isDisposed = true;
