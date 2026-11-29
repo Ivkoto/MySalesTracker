@@ -49,14 +49,8 @@ namespace MySalesTracker.Infrastructure.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.Sql(
-                """
-                IF EXISTS (SELECT 1 FROM Events WHERE PriceList <> 0)
-                    OR EXISTS (SELECT 1 FROM PriceRules WHERE PriceList <> 0)
-                BEGIN
-                    ;THROW 50010, N'Rollback of AddPriceLists would discard EU price-list data.', 1;
-                END
-                """);
+            // Keep the BG rules as the shared price list in the previous schema.
+            migrationBuilder.Sql("DELETE FROM [PriceRules] WHERE [PriceList] = 1;");
 
             migrationBuilder.DropIndex(
                 name: "IX_PriceRules_ProductId_PriceList",

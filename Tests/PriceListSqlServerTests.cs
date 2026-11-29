@@ -200,10 +200,7 @@ public sealed class PriceListSqlServerTests
             """,
             ct);
 
-        await using (var context = database.CreateContext())
-        {
-            await context.Database.GetService<IMigrator>().MigrateAsync(PreviousMigration, ct);
-        }
+        await MigrateToPreviousAsync(database, ct);
 
         Assert.Equal(0, await database.ScalarAsync(
             "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('Events') AND name = 'PriceList'", ct));
@@ -216,48 +213,46 @@ public sealed class PriceListSqlServerTests
             "SELECT COUNT(*) FROM sys.indexes WHERE name = 'IX_PriceRules_ProductId_Price'", ct));
     }
 
-    [Fact]
-    public async Task Downgrade_WithEUEvent_IsBlockedByGuard()
+    [Theory]
+    [InlineData(PriceList.BG)]
+    [InlineData(PriceList.EU)]
+    public async Task Downgrade_WithEUPrices_KeepsBGPricesAndRecordedSales(PriceList eventPriceList)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var database = await CreateOrSkipAsync(ct);
         await MigrateToCurrentAsync(database, ct);
 
         await database.ExecuteAsync(
-            """
-            INSERT INTO Events (Name, StartDate, EndDate, PriceList) VALUES (N'EU базар', '2026-11-05', '2026-11-07', 1);
-            INSERT INTO Products (Name, Brand, IsActive) VALUES (N'Свещ', N'Гора', 1);
-            INSERT INTO PriceRules (Price, UnitsPerSale, ProductId, SortOrder, Currency, IsDefault, PriceList) VALUES (20.00, 2, 1, 1, 0, 1, 0);
+            $"""
+            INSERT INTO Events (Name, StartDate, EndDate, PriceList) VALUES (N'Лиеж', '2026-11-27', '2026-11-29', {(int)eventPriceList});
+            INSERT INTO EventDays (EventId, Date, StartingPettyCash, StartingPettyCashCurrency) VALUES (1, '2026-11-27', 0.00, 0);
+            INSERT INTO Products (Name, Brand, IsActive) VALUES (N'Бандани', N'TOTEM', 1);
+            INSERT INTO PriceRules (Price, UnitsPerSale, ProductId, SortOrder, Currency, IsDefault, PriceList) VALUES
+                (25.00, 1, 1, 1, 0, 1, 0),
+                (30.00, 2, 1, 1, 0, 1, 1),
+                (25.00, 1, 1, 2, 0, 0, 1);
+            INSERT INTO Sale (EventDayId, ProductId, Price, QuantityUnits, DiscountValue, Notes, CreatedUtc, Currency)
+                VALUES (1, 1, 30.00, 2, 0.00, NULL, '2026-11-27T10:00:00', 0);
             """,
             ct);
 
-        await AssertDowngradeBlockedAsync(database, ct);
+        await MigrateToPreviousAsync(database, ct);
 
-        Assert.Equal(1, await database.ScalarAsync("SELECT COUNT(*) FROM Events WHERE PriceList = 1", ct));
-        Assert.Equal(1, await database.ScalarAsync(
+        Assert.Equal(0, await database.ScalarAsync(
             "SELECT COUNT(*) FROM __EFMigrationsHistory WHERE MigrationId LIKE '%_AddPriceLists'", ct));
-    }
-
-    [Fact]
-    public async Task Downgrade_WithEUPriceRule_IsBlockedByGuard()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        await using var database = await CreateOrSkipAsync(ct);
-        await MigrateToCurrentAsync(database, ct);
-
-        await database.ExecuteAsync(
+        Assert.Equal("Лиеж", await database.ScalarAsync("SELECT Name FROM Events", ct));
+        Assert.Equal(1, await database.ScalarAsync("SELECT COUNT(*) FROM PriceRules", ct));
+        Assert.Equal("25.00|1|1", await database.ScalarAsync("SELECT CONCAT(Price, '|', UnitsPerSale, '|', IsDefault) FROM PriceRules", ct));
+        var sale = await database.ScalarAsync(
             """
-            INSERT INTO Events (Name, StartDate, EndDate, PriceList) VALUES (N'BG базар', '2026-11-05', '2026-11-07', 0);
-            INSERT INTO Products (Name, Brand, IsActive) VALUES (N'Свещ', N'Гора', 1);
-            INSERT INTO PriceRules (Price, UnitsPerSale, ProductId, SortOrder, Currency, IsDefault, PriceList) VALUES (20.00, 2, 1, 1, 0, 1, 1);
+            SELECT CONCAT(s.Price, '|', s.QuantityUnits)
+            FROM Sale s
+            JOIN EventDays d ON d.EventDayId = s.EventDayId
+            JOIN Events e ON e.EventId = d.EventId
+            WHERE e.Name = N'Лиеж'
             """,
             ct);
-
-        await AssertDowngradeBlockedAsync(database, ct);
-
-        Assert.Equal(1, await database.ScalarAsync("SELECT COUNT(*) FROM PriceRules WHERE PriceList = 1", ct));
-        Assert.Equal(1, await database.ScalarAsync(
-            "SELECT COUNT(*) FROM __EFMigrationsHistory WHERE MigrationId LIKE '%_AddPriceLists'", ct));
+        Assert.Equal("30.00|2", sale);
     }
 
     static async Task MigrateToCurrentAsync(SqlServerTestDatabase database, CancellationToken ct)
@@ -266,17 +261,10 @@ public sealed class PriceListSqlServerTests
         await context.Database.MigrateAsync(ct);
     }
 
-    static async Task AssertDowngradeBlockedAsync(SqlServerTestDatabase database, CancellationToken ct)
+    static async Task MigrateToPreviousAsync(SqlServerTestDatabase database, CancellationToken ct)
     {
-        var exception = await Assert.ThrowsAsync<SqlException>(async () =>
-        {
-            await using var context = database.CreateContext();
-            await context.Database.GetService<IMigrator>().MigrateAsync(PreviousMigration, ct);
-        });
-
-        // The guard must fail before any index or column is dropped.
-        Assert.Equal(50010, exception.Number);
-        Assert.Contains("would discard EU price-list data", exception.Message, StringComparison.Ordinal);
+        await using var context = database.CreateContext();
+        await context.Database.GetService<IMigrator>().MigrateAsync(PreviousMigration, ct);
     }
 
     static async Task<SqlServerTestDatabase> CreateOrSkipAsync(CancellationToken ct)

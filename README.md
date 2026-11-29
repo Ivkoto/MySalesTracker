@@ -120,7 +120,7 @@ Blazor Server (.NET 10) application for tracking event sales with brand-based pr
   ```bash
   dotnet ef migrations add MigrationName --project MySalesTracker.Infrastructure --startup-project MySalesTracker.Web
   ```
-- Rolling back `AddPriceLists` is guarded. The downgrade throws `50010` while any `Events` or `PriceRules` row uses a price list other than BG (0), because dropping the columns would silently discard EU data.
+- Rolling back `AddPriceLists` deletes EU price rules and removes event price-list assignments. The downgrade preserves all events, recorded sales, and BG price rules. The previous app uses the BG rules as its shared price list.
 - To recreate a disposable development database:
   - Stop the app and drop the development database
   - Keep the checked-in migration files and model snapshot
